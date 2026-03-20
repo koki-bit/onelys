@@ -1,0 +1,366 @@
+name: act-local
+
+services:
+  frontend:
+    profiles: [ "ui", "full" ]
+    image: node:22-bookworm
+    init: true
+    working_dir: /workspace
+    volumes:
+      - ${FRONTEND_DIR:-./ActionAct/frontend}:/workspace
+      - frontend-node-modules:/workspace/node_modules
+    environment:
+      PORT: "3000"
+      HOSTNAME: "0.0.0.0"
+    command: >-
+      bash -lc ' set -eu; corepack enable; if [ -f pnpm-lock.yaml ]; then
+        pnpm install --frozen-lockfile || pnpm install;
+        pnpm dev --hostname 0.0.0.0 --port "$${PORT}";
+      elif [ -f yarn.lock ]; then
+        corepack prepare yarn@stable --activate;
+        yarn install --frozen-lockfile || yarn install;
+        yarn dev --host 0.0.0.0 --port "$${PORT}";
+      elif [ -f package.json ]; then
+        npm ci || npm install;
+        npx next dev --hostname 0.0.0.0 --port "$${PORT}";
+      else
+        echo "frontend source not found under $${PWD}. Set FRONTEND_DIR to the real app path.";
+        sleep infinity;
+      fi'
+    depends_on:
+      act-api:
+        condition: service_started
+    ports:
+      - "3000:3000"
+    networks:
+      - clarify-net
+
+  act-api:
+    profiles: [ "ui", "full" ]
+    image: golang:1.24-bookworm
+    init: true
+    working_dir: /workspace
+    volumes:
+      - ${ACT_API_DIR:-./ActionAct/act-api}:/workspace
+      - act-api-go-mod-cache:/go/pkg/mod
+      - act-api-go-build-cache:/root/.cache/go-build
+    environment:
+      PORT: "8080"
+      CORS_ALLOWED_ORIGINS: "http://localhost:3000"
+      REDIS_ADDR: redis:6379
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_DB: "0"
+      ACT_ADK_WORKER_URL: http://act-adk-worker:8000
+      GOOGLE_CLOUD_PROJECT: local-dev
+      FIRESTORE_EMULATOR_HOST: firebase-emulator:8081
+      FIREBASE_AUTH_EMULATOR_HOST: firebase-emulator:9099
+      STORAGE_EMULATOR_HOST: http://gcs-emulator:4443
+      SID_STRICT: "true"
+      SID_TTL_SECONDS: "86400"
+      CSRF_TTL_SECONDS: "86400"
+      SID_REQ_TTL_SECONDS: "900"
+      SID_LOCK_TTL_SECONDS: "10"
+      GCS_BUCKET: action-uploads-dev
+      # In local dev, presign returns a proxy URL through act-api itself so
+      # the browser doesn't need direct CORS access to the GCS emulator.
+      UPLOAD_PROXY_ORIGIN: http://localhost:8080
+      PUBSUB_EMULATOR_HOST: pubsub-emulator:8085
+      DISCORD_APPLICATION_ID: ${DISCORD_APPLICATION_ID:-}
+    command: >-
+      bash -c ' set -eu; if [ -f go.mod ]; then
+        go run ./cmd/act-api;
+      else
+        echo "act-api source not found under $${PWD}. Set ACT_API_DIR to the real app path.";
+        sleep infinity;
+      fi'
+    depends_on:
+      redis:
+        condition: service_healthy
+      act-adk-worker:
+        condition: service_started
+      pubsub-bootstrap:
+        condition: service_completed_successfully
+    ports:
+      - "8080:8080"
+    networks:
+      - clarify-net
+
+  act-adk-worker:
+    profiles: [ "ui", "full" ]
+    image: python:3.12-bookworm
+    init: true
+    working_dir: /workspace
+    volumes:
+      - ${ACT_ADK_WORKER_DIR:-./ActionAct/act-adk-worker}:/workspace
+    environment:
+      PORT: "8000"
+      GOOGLE_CLOUD_PROJECT: local-dev
+      FIRESTORE_EMULATOR_HOST: firebase-emulator:8081
+      STORAGE_EMULATOR_HOST: http://gcs-emulator:4443
+      VERTEX_USE_REAL_API: "false"
+      GEMINI_MODEL_FAST: gemini-3-flash-preview
+      GEMINI_MODEL_QUALITY: gemini-3.1-pro-preview
+    command: >-
+      bash -lc ' set -eu; export GOOGLE_API_KEY="$$(cat /run/secrets/google_api_key)"; python -m pip install --no-cache-dir --upgrade pip; if [ -f requirements.txt ]; then
+        pip install --no-cache-dir -r requirements.txt;
+      elif [ -f pyproject.toml ]; then
+        pip install --no-cache-dir -e .;
+      else
+        pip install --no-cache-dir fastapi uvicorn;
+      fi; if [ -f app/main.py ]; then
+        uvicorn app.main:app --host 0.0.0.0 --port "$${PORT}" --reload;
+      else
+        echo "act-adk-worker source not found under $${PWD}. Set ACT_ADK_WORKER_DIR to the real app path.";
+        sleep infinity;
+      fi'
+    ports:
+      - "8000:8000"
+    secrets:
+      - google_api_key
+    networks:
+      - clarify-net
+
+  gcs-bootstrap:
+    profiles: [ "full" ]
+    image: busybox:1.36
+    init: true
+    restart: "no"
+    volumes:
+      - gcs-emulator-data:/data
+      - ./docker/gcs:/bootstrap:ro
+    command: [ "sh", "/bootstrap/init.sh" ]
+
+  organize:
+    profiles: [ "full" ]
+    image: node:22-bookworm
+    init: true
+    working_dir: /workspace
+    volumes:
+      - ${ORGANIZE_DIR:-./ActionOrganize}:/workspace
+    environment:
+      PORT: "8090"
+      STATE_BACKEND: firestore
+      GOOGLE_CLOUD_PROJECT: local-dev
+      PUBSUB_EMULATOR_HOST: pubsub-emulator:8085
+      PUBSUB_TOPIC_NAME: mind-events
+      PUBSUB_PUBLISH_ENABLED: "true"
+      FIRESTORE_EMULATOR_HOST: firebase-emulator:8081
+      STORAGE_EMULATOR_HOST: http://gcs-emulator:4443
+      ORGANIZE_GCS_BUCKET: action-uploads-dev
+      LEASE_TTL_SECONDS: "120"
+      GEMINI_MODEL_FAST: gemini-3-flash-preview
+      GEMINI_MODEL_QUALITY: gemini-3.1-pro-preview
+      GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/gcp_sa.json
+      LLM_LIMITER_REDIS_URL: redis://redis:6379
+      LLM_LIMITER_TARGET_TPM: "1000000"
+      LLM_LIMITER_TARGET_RPM: "1000"
+      LLM_LIMITER_MAX_CONCURRENCY: "50"
+    command: >-
+      bash -lc ' set -eu; export GOOGLE_API_KEY="$$(cat /run/secrets/google_api_key)"; corepack enable; if [ -f pnpm-lock.yaml ]; then
+        pnpm install --frozen-lockfile || pnpm install;
+        pnpm dev;
+      elif [ -f yarn.lock ]; then
+        corepack prepare yarn@stable --activate;
+        yarn install --frozen-lockfile || yarn install;
+        yarn dev;
+      elif [ -f package.json ]; then
+        npm ci || npm install;
+        npm run dev;
+      else
+        echo "organize source not found under $${PWD}. Set ORGANIZE_DIR to the real app path.";
+        sleep infinity;
+      fi'
+    depends_on:
+      redis:
+        condition: service_healthy
+      pubsub-emulator:
+        condition: service_healthy
+      firebase-emulator:
+        condition: service_healthy
+      gcs-emulator:
+        condition: service_healthy
+    secrets:
+      - google_api_key
+    ports:
+      - "8090:8090"
+    networks:
+      - clarify-net
+
+  action-ingest:
+    profiles: [ "full" ]
+    image: node:22-bookworm
+    init: true
+    working_dir: /workspace
+    volumes:
+      - ./ActionIngest:/workspace
+      - ./:/repo
+    environment:
+      INGEST_WORKSPACE_ID: local-dev
+      GOOGLE_CLOUD_PROJECT: local-dev
+      PUBSUB_TOPIC_NAME: mind-events
+      PUBSUB_MODE: emulator
+      PUBSUB_EMULATOR_HOST: pubsub-emulator:8085
+      GCS_EMULATOR_HOST: http://gcs-emulator:4443
+      INGEST_ASSET_BUCKET: action-uploads-dev
+      INGEST_TARGET_CHUNK_TOKENS: "6000"
+      INGEST_RESERVED_OUTPUT_TOKENS: "512"
+      INGEST_PRIORITY: normal
+      INGEST_TOPIC_PREFIX: topic:ingest
+      INGEST_INPUT_FILE:
+    command: >-
+      bash -lc ' set -eu; npm ci || npm install;
+        if [ -z "$${INGEST_INPUT_FILE}" ]; then
+          echo "Set INGEST_INPUT_FILE to run ActionIngest. Container will stay idle.";
+          sleep infinity;
+        fi;
+        npm run dev -- --input "$${INGEST_INPUT_FILE}" '
+    depends_on:
+      pubsub-emulator:
+        condition: service_healthy
+      organize:
+        condition: service_started
+    networks:
+      - clarify-net
+
+  discord-bot:
+    profiles: [ "full" ]
+    build:
+      context: ./ActionOrganize/discord-bot
+      dockerfile: Dockerfile
+    init: true
+    environment:
+      DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}
+      GOOGLE_CLOUD_PROJECT: local-dev
+      FIRESTORE_EMULATOR_HOST: firebase-emulator:8081
+      PUBSUB_EMULATOR_HOST: pubsub-emulator:8085
+      STORAGE_EMULATOR_HOST: http://gcs-emulator:4443
+      GCS_BUCKET: action-uploads-dev
+      PUBSUB_TOPIC_NAME: mind-events
+    depends_on:
+      firebase-emulator:
+        condition: service_healthy
+      pubsub-emulator:
+        condition: service_healthy
+      gcs-emulator:
+        condition: service_healthy
+    networks:
+      - clarify-net
+
+  redis:
+    profiles: [ "ui", "full" ]
+    image: redis:7-alpine
+    command: [ "redis-server", "--appendonly", "yes" ]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - clarify-net
+
+  firebase-emulator:
+    profiles: [ "full" ]
+    build:
+      context: .
+      dockerfile: ./docker/firebase/Dockerfile
+    init: true
+    working_dir: /workspace
+    volumes:
+      - ./docker/firebase:/workspace
+      - firebase-emulator-data:/data
+    environment:
+      GCLOUD_PROJECT: local-dev
+      FIREBASE_CLI_EXPERIMENTS: webframeworks
+    command: >-
+      bash -lc ' set -eu; firebase emulators:start --project "$${GCLOUD_PROJECT}" --config /workspace/firebase.json --only auth,firestore --import /data --export-on-exit'
+    ports:
+      - "8081:8081"
+      - "9099:9099"
+      - "4000:4000"
+    healthcheck:
+      test: [ "CMD-SHELL", "bash -lc 'cat < /dev/null > /dev/tcp/127.0.0.1/8081 && cat < /dev/null > /dev/tcp/127.0.0.1/9099'" ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    networks:
+      - clarify-net
+
+  gcs-emulator:
+    profiles: [ "full" ]
+    image: ${GCS_EMULATOR_IMAGE:-fsouza/fake-gcs-server:latest}
+    command: [ "-scheme", "http", "-port", "4443", "-external-url", "http://gcs-emulator:4443", "-data", "/data" ]
+    ports:
+      - "4443:4443"
+    volumes:
+      - gcs-emulator-data:/data
+    depends_on:
+      gcs-bootstrap:
+        condition: service_completed_successfully
+    healthcheck:
+      test: [ "CMD-SHELL", "wget -qO- http://127.0.0.1:4443/storage/v1/b >/dev/null 2>&1 || exit 1" ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    networks:
+      - clarify-net
+
+  pubsub-emulator:
+    profiles: [ "full" ]
+    build:
+      context: .
+      dockerfile: ./docker/pubsub/Dockerfile
+    init: true
+    environment:
+      GOOGLE_CLOUD_PROJECT: local-dev
+    command: [ "bash", "-lc", "set -eu; gcloud beta emulators pubsub start --project=\"$${GOOGLE_CLOUD_PROJECT}\" --host-port=0.0.0.0:8085" ]
+    ports:
+      - "8085:8085"
+    healthcheck:
+      test: [ "CMD-SHELL", "bash -lc 'cat < /dev/null > /dev/tcp/127.0.0.1/8085'" ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    networks:
+      - clarify-net
+
+  pubsub-bootstrap:
+    profiles: [ "full" ]
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli:stable
+    init: true
+    restart: "no"
+    working_dir: /bootstrap
+    environment:
+      PUBSUB_EMULATOR_HOST: pubsub-emulator:8085
+      PUBSUB_PROJECT_ID: local-dev
+      ORGANIZE_PUSH_ENDPOINT: http://organize:8090/events
+    volumes:
+      - ./docker/pubsub:/bootstrap:ro
+    command: [ "bash", "/bootstrap/init.sh" ]
+    depends_on:
+      pubsub-emulator:
+        condition: service_healthy
+      organize:
+        condition: service_started
+    networks:
+      - clarify-net
+
+networks:
+  clarify-net:
+    name: clarify-net
+
+secrets:
+  google_api_key:
+    file: ${GOOGLE_API_KEY_FILE:-./.secrets/google_api_key}
+
+volumes:
+  frontend-node-modules:
+  act-api-go-mod-cache:
+  act-api-go-build-cache:
+  redis-data:
+  firebase-emulator-data:
+  gcs-emulator-data:
