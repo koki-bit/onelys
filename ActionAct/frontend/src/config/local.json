@@ -1,0 +1,12 @@
+{
+  "rpcBaseUrl": "http://localhost:8080",
+  "actApiBaseUrl": "http://localhost:8080",
+  "firebaseApiKey": "local-dev-api-key",
+  "firebaseAuthDomain": "local-dev.firebaseapp.com",
+  "firebaseAppId": "1:000000000000:web:localdev",
+  "firebaseAuthEmulatorHost": "localhost:9099",
+  "firestoreEmulatorHost": "localhost:8081",
+  "gcloudProject": "local-dev",
+  "requireBootstrapCsrfHeader": false,
+  "useActApiProxy": false
+}
